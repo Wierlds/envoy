@@ -1137,7 +1137,7 @@
     renderAllTasks();
 
     if (isConnected) {
-      syncTaskToGoogle(task);
+      syncTaskToGoogle(task, false);
     } else {
       showToast('Task saved · Connect Google Calendar to enable reminders');
     }
@@ -1186,12 +1186,14 @@
   }
 
   function deleteTask(id) {
+    const task = tasks.find(t => t.id === id);
     tasks = tasks.filter(t => t.id !== id);
     saveTasks();
     closeDetail();
     renderTodayView();
     renderAllTasks();
     renderCalendar();
+    if (task && task.gcalId) deleteFromGoogle(task.gcalId);
     showToast('Task deleted');
   }
 
@@ -1201,6 +1203,21 @@
   let tokenClient = null;
   let accessToken = localStorage.getItem('envoy_gtoken') || null;
 
+  function setConnectedUI(connected) {
+    isConnected = connected;
+    document.getElementById('gcalStatus').textContent = connected ? 'Connected' : 'Not connected';
+    document.getElementById('gcalDot').classList.toggle('connected', connected);
+    document.getElementById('syncBtn').classList.toggle('synced', connected);
+  }
+
+  function handleTokenExpiry() {
+    accessToken = null;
+    localStorage.removeItem('envoy_gtoken');
+    setConnectedUI(false);
+    document.getElementById('gcalStatus').textContent = 'Session expired — reconnect';
+    showToast('Session expired — please reconnect Google');
+  }
+
   // Load Google Identity Services
   function loadGoogleAuth() {
     const script = document.createElement('script');
@@ -1209,24 +1226,20 @@
       tokenClient = google.accounts.oauth2.initTokenClient({
         client_id: CLIENT_ID,
         scope: SCOPES,
-        callback: (resp) => {
+        callback: async (resp) => {
           if (resp.error) { showToast('Google sign-in failed'); return; }
           accessToken = resp.access_token;
           localStorage.setItem('envoy_gtoken', accessToken);
-          isConnected = true;
-          document.getElementById('gcalStatus').textContent = 'Connected';
-          document.getElementById('gcalDot').classList.add('connected');
-          document.getElementById('syncBtn').classList.add('synced');
-          showToast('Google Calendar connected');
-          syncAllTasks();
+          setConnectedUI(true);
+          showToast('Connected — pulling your tasks...');
+          await pullFromGoogle();
         }
       });
-      // If we have a saved token, mark as connected
+
+      // If saved token exists, try pulling immediately
       if (accessToken) {
-        isConnected = true;
-        document.getElementById('gcalStatus').textContent = 'Connected';
-        document.getElementById('gcalDot').classList.add('connected');
-        document.getElementById('syncBtn').classList.add('synced');
+        setConnectedUI(true);
+        pullFromGoogle();
       }
     };
     document.head.appendChild(script);
@@ -1245,33 +1258,108 @@
       document.querySelectorAll('nav button').forEach((b,i) => b.classList.toggle('active', i === 3));
       return;
     }
-    syncAllTasks();
+    pullFromGoogle();
   }
 
-  async function syncAllTasks() {
+  // ── PULL: Google Calendar → Envoy ─────────────────
+  async function pullFromGoogle() {
     const btn = document.getElementById('syncBtn');
     btn.classList.add('syncing');
     btn.textContent = 'SYNCING';
-    let count = 0;
-    for (const task of tasks) {
-      await syncTaskToGoogle(task, true);
-      count++;
+
+    try {
+      // Fetch all future Envoy events from Google Calendar
+      const now = new Date().toISOString();
+      const res = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events?q=%5BEnvoy%5D&timeMin=${encodeURIComponent(now)}&maxResults=250&singleEvents=true&orderBy=startTime`,
+        { headers: { 'Authorization': `Bearer ${accessToken}` } }
+      );
+
+      if (res.status === 401) { handleTokenExpiry(); return; }
+
+      const data = await res.json();
+      const items = data.items || [];
+
+      // Parse Envoy events back into tasks
+      const pulled = [];
+      for (const item of items) {
+        if (!item.summary || !item.summary.startsWith('[Envoy]')) continue;
+        const desc = item.description || '';
+        const catMatch = desc.match(/Category: (\w+)/);
+        const tierMatch = desc.match(/Tier: (\w+)/);
+        const idMatch = desc.match(/ID: (\d+)/);
+
+        pulled.push({
+          id: idMatch ? idMatch[1] : item.id,
+          gcalId: item.id,
+          name: item.summary.replace('[Envoy] ', '').trim(),
+          date: item.start.date || item.start.dateTime?.split('T')[0],
+          category: catMatch ? catMatch[1] : 'task',
+          tier: tierMatch ? tierMatch[1] : 'light',
+          created: item.created || new Date().toISOString()
+        });
+      }
+
+      // Also fetch past events (no timeMin filter) to get completed ones
+      const pastRes = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events?q=%5BEnvoy%5D&timeMax=${encodeURIComponent(now)}&maxResults=100&singleEvents=true&orderBy=startTime`,
+        { headers: { 'Authorization': `Bearer ${accessToken}` } }
+      );
+
+      if (pastRes.ok) {
+        const pastData = await pastRes.json();
+        const pastItems = pastData.items || [];
+        for (const item of pastItems) {
+          if (!item.summary || !item.summary.startsWith('[Envoy]')) continue;
+          const desc = item.description || '';
+          const catMatch = desc.match(/Category: (\w+)/);
+          const tierMatch = desc.match(/Tier: (\w+)/);
+          const idMatch = desc.match(/ID: (\d+)/);
+          pulled.push({
+            id: idMatch ? idMatch[1] : item.id,
+            gcalId: item.id,
+            name: item.summary.replace('[Envoy] ', '').trim(),
+            date: item.start.date || item.start.dateTime?.split('T')[0],
+            category: catMatch ? catMatch[1] : 'task',
+            tier: tierMatch ? tierMatch[1] : 'light',
+            created: item.created || new Date().toISOString()
+          });
+        }
+      }
+
+      // Deduplicate by id
+      const seen = new Set();
+      tasks = pulled.filter(t => {
+        if (seen.has(t.id)) return false;
+        seen.add(t.id);
+        return true;
+      });
+
+      saveTasks();
+      renderTodayView();
+      renderCalendar();
+      renderAllTasks();
+
+      btn.classList.remove('syncing');
+      btn.textContent = 'SYNC';
+      showToast(`Synced — ${tasks.length} task${tasks.length !== 1 ? 's' : ''} loaded`);
+
+    } catch(e) {
+      btn.classList.remove('syncing');
+      btn.textContent = 'SYNC';
+      showToast('Sync failed — check connection');
     }
-    btn.classList.remove('syncing');
-    btn.textContent = 'SYNC';
-    showToast(`${count} task${count !== 1 ? 's' : ''} synced to Google Calendar`);
   }
 
+  // ── PUSH: Envoy → Google Calendar ─────────────────
   async function syncTaskToGoogle(task, silent = false) {
     if (!accessToken) return;
 
     const remindersInDays = TIER_REMINDERS[task.tier];
-    const taskDate = new Date(task.date + 'T09:00:00');
 
-    // Create the main event
     const event = {
       summary: `[Envoy] ${task.name}`,
-      description: `Category: ${task.category}\nTier: ${task.tier}\nManaged by Envoy`,
+      description: `Category: ${task.category}\nTier: ${task.tier}\nID: ${task.id}\nManaged by Envoy`,
       start: { date: task.date },
       end: { date: task.date },
       reminders: {
@@ -1293,25 +1381,30 @@
         body: JSON.stringify(event)
       });
 
-      if (res.status === 401) {
-        // Token expired
-        accessToken = null;
-        localStorage.removeItem('envoy_gtoken');
-        isConnected = false;
-        document.getElementById('gcalStatus').textContent = 'Token expired — reconnect';
-        document.getElementById('gcalDot').classList.remove('connected');
-        document.getElementById('syncBtn').classList.remove('synced');
-        showToast('Session expired — please reconnect Google');
-        return;
-      }
+      if (res.status === 401) { handleTokenExpiry(); return; }
+
+      const created = await res.json();
+      // Store the Google Calendar event ID on the task
+      task.gcalId = created.id;
+      saveTasks();
 
       if (!silent) {
-        const data = await res.json();
         showToast(`"${task.name}" synced with ${remindersInDays.length} reminder${remindersInDays.length !== 1 ? 's' : ''}`);
       }
     } catch(e) {
       if (!silent) showToast('Sync failed — check connection');
     }
+  }
+
+  // ── DELETE from Google Calendar ────────────────────
+  async function deleteFromGoogle(gcalId) {
+    if (!accessToken || !gcalId) return;
+    try {
+      await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${gcalId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${accessToken}` }
+      });
+    } catch(e) { /* silent fail */ }
   }
 
   loadGoogleAuth();
